@@ -1,0 +1,607 @@
+openapi: 3.0.3
+info:
+  title: Velozity Global Solutions API
+  description: |
+    Multi-Tenant REST API with Rate Limiting, Queue-Based Email Engine & Audit Trail.
+
+    ## Authentication
+    All endpoints (except /health and /metrics) require a Bearer token:
+    ```
+    Authorization: Bearer vgk_<your-api-key>
+    ```
+
+    ## Rate Limit Headers
+    Every authenticated response includes:
+    - `X-RateLimit-Limit` — Maximum requests allowed in the window
+    - `X-RateLimit-Remaining` — Requests remaining in the current window
+    - `X-RateLimit-Reset` — Unix timestamp when the window resets
+
+    ## Error Format
+    All errors follow a consistent structure:
+    ```json
+    { "error": { "code": "ERROR_CODE", "message": "Human-readable message", "details": {} } }
+    ```
+
+  version: 1.0.0
+
+servers:
+  - url: http://localhost:3000
+    description: Local development
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: API key obtained from seed script or key creation endpoint
+    InternalKey:
+      type: apiKey
+      in: header
+      name: X-Internal-Key
+      description: Internal API key for /health and /metrics endpoints
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              example: VALIDATION_ERROR
+            message:
+              type: string
+              example: Invalid request data
+            details:
+              type: object
+
+    ApiKey:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        keyPrefix:
+          type: string
+          example: "vgk_AbCd"
+        isActive:
+          type: boolean
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        rotatedAt:
+          type: string
+          format: date-time
+          nullable: true
+
+    User:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+        role:
+          type: string
+          enum: [OWNER, MEMBER]
+        createdAt:
+          type: string
+          format: date-time
+
+    AuditLog:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        action:
+          type: string
+          example: USER_INVITED
+        resourceType:
+          type: string
+          example: user
+        resourceId:
+          type: string
+          nullable: true
+        previousValue:
+          type: object
+          nullable: true
+        newValue:
+          type: object
+          nullable: true
+        ipAddress:
+          type: string
+        chainHash:
+          type: string
+          description: SHA-256 hash of this entry chained with previous entry hash
+        sequenceNum:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+
+paths:
+  # ─── Auth ──────────────────────────────────────────────────────────
+  /auth/keys:
+    get:
+      summary: List API keys for current user
+      security:
+        - BearerAuth: []
+      tags: [Auth]
+      responses:
+        '200':
+          description: List of API keys (no raw key shown)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ApiKey'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+    post:
+      summary: Create a new API key for a user (Owner only)
+      security:
+        - BearerAuth: []
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userId]
+              properties:
+                userId:
+                  type: string
+                  format: uuid
+      responses:
+        '201':
+          description: New API key created. Raw key shown only once.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      rawKey:
+                        type: string
+                        description: Only shown once. Store securely.
+                      keyPrefix:
+                        type: string
+                      createdAt:
+                        type: string
+                        format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /auth/keys/rotate:
+    post:
+      summary: Rotate current API key (Owner only)
+      description: |
+        Rotates the API key used to make this request.
+        Old key remains valid for **15 minutes** (grace period).
+        After grace period, old key is permanently deactivated.
+        Owner receives an email notification.
+      security:
+        - BearerAuth: []
+      tags: [Auth]
+      responses:
+        '200':
+          description: Key rotation successful
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  data:
+                    type: object
+                    properties:
+                      newKey:
+                        type: object
+                        properties:
+                          id:
+                            type: string
+                          rawKey:
+                            type: string
+                            description: Only shown once. Store securely.
+                          keyPrefix:
+                            type: string
+                          createdAt:
+                            type: string
+                      oldKey:
+                        type: object
+                        properties:
+                          id:
+                            type: string
+                          expiresAt:
+                            type: string
+                            format: date-time
+                          gracePeriodMinutes:
+                            type: integer
+                            example: 15
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  # ─── Tenants ───────────────────────────────────────────────────────
+  /tenants/me:
+    get:
+      summary: Get current tenant info
+      security:
+        - BearerAuth: []
+      tags: [Tenants]
+      responses:
+        '200':
+          description: Tenant info
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      name:
+                        type: string
+                      slug:
+                        type: string
+                      createdAt:
+                        type: string
+                      _count:
+                        type: object
+                        properties:
+                          users:
+                            type: integer
+                          apiKeys:
+                            type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /tenants/users:
+    get:
+      summary: List users in current tenant
+      security:
+        - BearerAuth: []
+      tags: [Tenants]
+      responses:
+        '200':
+          description: List of users
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/User'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /tenants/users/invite:
+    post:
+      summary: Invite a user to the tenant (Owner only)
+      description: Creates the user, issues their first API key, and sends an invitation email.
+      security:
+        - BearerAuth: []
+      tags: [Tenants]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, name]
+              properties:
+                email:
+                  type: string
+                  format: email
+                name:
+                  type: string
+                role:
+                  type: string
+                  enum: [OWNER, MEMBER]
+                  default: MEMBER
+      responses:
+        '201':
+          description: User invited and API key created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      user:
+                        $ref: '#/components/schemas/User'
+                      apiKey:
+                        type: object
+                        properties:
+                          id:
+                            type: string
+                          rawKey:
+                            type: string
+                            description: Only shown once.
+                          keyPrefix:
+                            type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /tenants/users/{userId}:
+    get:
+      summary: Get a specific user (must be in same tenant)
+      security:
+        - BearerAuth: []
+      tags: [Tenants]
+      parameters:
+        - in: path
+          name: userId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: User info
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/User'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      summary: Update user role (Owner only)
+      security:
+        - BearerAuth: []
+      tags: [Tenants]
+      parameters:
+        - in: path
+          name: userId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role:
+                  type: string
+                  enum: [OWNER, MEMBER]
+      responses:
+        '200':
+          description: User role updated
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ─── Audit ─────────────────────────────────────────────────────────
+  /audit:
+    get:
+      summary: Query audit logs with filters and cursor-based pagination
+      security:
+        - BearerAuth: []
+      tags: [Audit]
+      parameters:
+        - in: query
+          name: userId
+          schema:
+            type: string
+            format: uuid
+        - in: query
+          name: action
+          schema:
+            type: string
+        - in: query
+          name: resourceType
+          schema:
+            type: string
+        - in: query
+          name: dateFrom
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: dateTo
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: cursor
+          schema:
+            type: string
+          description: Base64-encoded cursor for pagination
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        '200':
+          description: Paginated audit logs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AuditLog'
+                  pagination:
+                    type: object
+                    properties:
+                      limit:
+                        type: integer
+                      hasNextPage:
+                        type: boolean
+                      nextCursor:
+                        type: string
+                        nullable: true
+
+  /audit/verify:
+    get:
+      summary: Verify audit chain integrity
+      description: |
+        Recomputes the entire SHA-256 chain for the tenant's audit logs.
+        Returns `intact: true` if no tampering is detected.
+        Returns `intact: false` with the first broken entry ID if tampering is found.
+      security:
+        - BearerAuth: []
+      tags: [Audit]
+      responses:
+        '200':
+          description: Verification result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      tenantId:
+                        type: string
+                      intact:
+                        type: boolean
+                      totalEntries:
+                        type: integer
+                      firstBrokenEntryId:
+                        type: string
+                        nullable: true
+                      firstBrokenSequenceNum:
+                        type: integer
+                        nullable: true
+                      verifiedAt:
+                        type: string
+                        format: date-time
+
+  # ─── Health & Metrics ──────────────────────────────────────────────
+  /health:
+    get:
+      summary: System health check
+      security:
+        - InternalKey: []
+      tags: [Observability]
+      responses:
+        '200':
+          description: System is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [healthy, degraded]
+                  timestamp:
+                    type: string
+                  checks:
+                    type: object
+                    properties:
+                      api:
+                        type: object
+                      database:
+                        type: object
+                      redis:
+                        type: object
+                      queue:
+                        type: object
+        '503':
+          description: System is degraded
+
+  /metrics:
+    get:
+      summary: Per-tenant usage statistics
+      security:
+        - InternalKey: []
+      tags: [Observability]
+      parameters:
+        - in: query
+          name: tenantId
+          schema:
+            type: string
+            format: uuid
+          description: Filter to specific tenant (omit for all tenants)
+      responses:
+        '200':
+          description: Usage statistics
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+
+  components:
+    responses:
+      Unauthorized:
+        description: Missing or invalid API key
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Error'
+      Forbidden:
+        description: Insufficient permissions
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Error'
+      NotFound:
+        description: Resource not found
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Error'
+      Conflict:
+        description: Resource already exists
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Error'
